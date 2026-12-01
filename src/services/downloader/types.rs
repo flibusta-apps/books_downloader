@@ -9,7 +9,7 @@ use futures::TryStreamExt;
 use tokio_util::io::StreamReader;
 
 pub enum Data {
-    Response(Response),
+    Response(Response, Bytes),
     SpooledTempFile(SpooledTempFile),
 }
 
@@ -130,7 +130,10 @@ impl DownloadResult {
         let data_size = self.data_size as u64;
 
         match self.data {
-            Data::Response(v) => Box::pin(limit_async_read(get_response_async_read(v), data_size)),
+            Data::Response(v, prefix) => Box::pin(limit_async_read(
+                AsyncReadExt::chain(std::io::Cursor::new(prefix), get_response_async_read(v)),
+                data_size,
+            )),
             Data::SpooledTempFile(v) => spooled_temp_file_into_async_read(v),
         }
     }

@@ -13,11 +13,11 @@ use crate::config::{self, source_label};
 
 use self::error::DownloadError;
 use self::types::{Data, DownloadResult};
-use self::utils::{response_to_download_data, response_to_tempfile};
+use self::utils::{buffer_body, response_to_download_data, response_to_tempfile};
 use self::zip::{is_precompressed_file_type, unzip, zip};
 
 use super::book_library::types::BookWithRemote;
-use super::convert::convert_file;
+use super::convert::{buffer_converted_file, convert_file};
 use super::{book_library::get_remote_book, filename_getter::get_filename_by_book};
 
 /// How long a request waits for a free download slot before being rejected with 503.
@@ -192,27 +192,31 @@ pub async fn download(
         }
     };
 
-    let response = match response.error_for_status() {
-        Ok(v) => v,
-        Err(err) => {
-            metrics::counter!(
-                "downloader_source_requests_total",
-                "source" => source.clone(),
-                "outcome" => "http_error"
-            )
-            .increment(1);
-            let err = err.without_url();
-            warn!(
-                source = %source,
-                book_id,
-                file_type = book_file_type,
-                stage = "mirror_fetch",
-                error = %err,
-                "mirror returned an error status"
-            );
-            return Err(DownloadError::SourceUnavailable);
-        }
-    };
+    if response.status() != reqwest::StatusCode::OK {
+        metrics::counter!(
+            "downloader_source_requests_total",
+            "source" => source.clone(),
+            "outcome" => "http_error"
+        )
+        .increment(1);
+        warn!(
+            source = %source,
+            book_id,
+            file_type = book_file_type,
+            stage = "mirror_fetch",
+            status = %response.status(),
+            "mirror returned an error status"
+        );
+        return Err(DownloadError::SourceUnavailable);
+    }
+
+    if response
+        .headers()
+        .contains_key(reqwest::header::CONTENT_RANGE)
+    {
+        warn!(source = %source, book_id, file_type = book_file_type, "mirror returned an unsolicited Content-Range");
+        return Err(DownloadError::SourceUnavailable);
+    }
 
     let headers = response.headers();
     let content_type = match headers.get("Content-Type") {
@@ -299,43 +303,22 @@ pub async fn download_chain(
 
     let (mut response, is_zip) = download(book.remote_id, fetch_type, &source_config).await?;
 
-    if is_zip && !converting && file_type == "html" {
-        let (filename, filename_ascii) = filename_pair(&book, &file_type, true, normalized);
-        let (data, data_size) = response_to_download_data(response, limits.max_download_bytes)
-            .await
-            .inspect_err(|_| {
-                warn!(
-                    source = %source,
-                    book_id = book.remote_id,
-                    file_type = %file_type,
-                    stage = "buffer_response",
-                    "failed to read HTML archive response body"
-                );
-            })?;
-
-        return Ok(DownloadResult::new(
-            data,
-            filename,
-            filename_ascii,
-            data_size,
-        ));
-    }
-
     let unzip_needed = needs_unzip(fetch_type, is_zip);
 
     if !converting && !final_need_zip && !unzip_needed {
-        let (filename, filename_ascii) = filename_pair(&book, &file_type, false, normalized);
-        let (data, data_size) = response_to_download_data(response, limits.max_download_bytes)
-            .await
-            .inspect_err(|_| {
-                warn!(
-                    source = %source,
-                    book_id = book.remote_id,
-                    file_type = %file_type,
-                    stage = "buffer_response",
-                    "failed to read direct download response body"
-                );
-            })?;
+        let (data, data_size, html_zip) =
+            response_to_download_data(response, limits.max_download_bytes, file_type == "html")
+                .await
+                .inspect_err(|_| {
+                    warn!(
+                        source = %source,
+                        book_id = book.remote_id,
+                        file_type = %file_type,
+                        stage = "buffer_response",
+                        "failed to read direct download response body"
+                    );
+                })?;
+        let (filename, filename_ascii) = filename_pair(&book, &file_type, html_zip, normalized);
 
         return Ok(DownloadResult::new(
             data,
@@ -433,21 +416,17 @@ pub async fn download_chain(
                 err
             })?;
 
-        response_to_tempfile(
-            &mut converted,
-            limits.max_download_bytes,
-            config::CONFIG.converted_response_spool_bytes,
-        )
-        .await
-        .inspect_err(|_| {
-            warn!(
-                source = %source,
-                book_id = book.remote_id,
-                file_type = %file_type,
-                stage = "buffer_response",
-                "failed to buffer converted response body to a temp file"
-            );
-        })?
+        buffer_converted_file(&mut converted, limits.max_download_bytes)
+            .await
+            .inspect_err(|_| {
+                warn!(
+                    source = %source,
+                    book_id = book.remote_id,
+                    file_type = %file_type,
+                    stage = "buffer_response",
+                    "failed to buffer converted response body to a temp file"
+                );
+            })?
     } else {
         (unzipped_temp_file, data_size)
     };
@@ -554,10 +533,15 @@ async fn attempt_chain(
         )
         .await?;
         if converting {
-            if let Data::Response(mut response) = result.data {
-                let (file, size) =
-                    response_to_tempfile(&mut response, limits.max_download_bytes, 5 * 1024 * 1024)
-                        .await?;
+            if let Data::Response(mut response, prefix) = result.data {
+                let (file, size) = buffer_body(
+                    &mut response,
+                    limits.max_download_bytes,
+                    5 * 1024 * 1024,
+                    prefix,
+                    |_| DownloadError::SourceUnavailable,
+                )
+                .await?;
                 result.data = Data::SpooledTempFile(file);
                 result.data_size = size;
             }
@@ -588,16 +572,7 @@ async fn attempt_chain(
             ));
         };
         let mut response = convert_file(file, file_type.to_string()).await?;
-        let (file, size) = response_to_tempfile(
-            &mut response,
-            limits.max_download_bytes,
-            config::CONFIG.converted_response_spool_bytes,
-        )
-        .await
-        .map_err(|err| match err {
-            DownloadError::SourceUnavailable => DownloadError::ConverterUnavailable,
-            other => other,
-        })?;
+        let (file, size) = buffer_converted_file(&mut response, limits.max_download_bytes).await?;
         let (filename, ascii) = filename_pair(book, file_type, false, normalized);
         Ok(DownloadResult::new(
             Data::SpooledTempFile(file),
@@ -615,7 +590,7 @@ async fn with_conversion_budget<T>(
 ) -> Result<T, DownloadError> {
     tokio::time::timeout(budget, conversion)
         .await
-        .map_err(|_| DownloadError::ConverterUnavailable)?
+        .map_err(|_| DownloadError::ConverterTimeout)?
 }
 
 pub async fn start_download_futures(
@@ -922,7 +897,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, DownloadError::ConverterUnavailable));
+        assert!(matches!(err, DownloadError::ConverterTimeout));
         assert!(!err.is_mirror_failure());
         for status in [422, 503] {
             let err = with_conversion_budget(conversion_budget, async {
@@ -956,6 +931,42 @@ mod tests {
                     super::super::book_library::error::BookLibraryError::NotFound
                 ))
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_or_empty_mirror_response_fails_over_to_full_book() {
+        let bad_responses: &[&[u8]] = &[
+            b"HTTP/1.1 204 No Content\r\n\r\n",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\n\r\nbad",
+            b"HTTP/1.1 200 OK\r\nContent-Range: bytes 0-2/10\r\nContent-Length: 3\r\n\r\nbad",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        ];
+        for bad in bad_responses {
+            let first = spawn_raw_server(bad.to_vec()).await;
+            let second =
+                spawn_raw_server(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbook".to_vec())
+                    .await;
+            let result = start_download_futures(
+                &make_book("fb2"),
+                "fb2",
+                true,
+                &[make_source_config(first), make_source_config(second)],
+                generous_limits(),
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let mut bytes = Vec::new();
+            result
+                .get_async_read()
+                .read_to_end(&mut bytes)
+                .await
+                .unwrap();
+            assert_eq!(bytes, b"book", "failed to skip {bad:?}");
         }
     }
 
@@ -1152,29 +1163,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn html_zip_missing_content_length_falls_back_to_buffering() {
-        let body = b"<html>fake</html>";
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
-            body.len(),
-            std::str::from_utf8(body).unwrap()
-        );
-        let base_url = spawn_raw_server(response.into_bytes()).await;
-        let source_config = make_source_config(base_url);
-        let book = make_book("html");
-
-        let result = download_chain(
-            std::sync::Arc::new(book),
-            "html".to_string(),
-            source_config,
-            false,
-            true,
-            generous_limits(),
-        )
-        .await;
-
-        let data = result.expect("download_chain should succeed despite missing Content-Length");
-        assert_eq!(data.data_size, body.len());
+    async fn html_filenames_follow_packaging_even_with_misleading_content_type() {
+        let html = b"<html>book</html>";
+        let (mut zipped, _) = zip(html.as_slice(), "book.html", 6, false).unwrap();
+        let mut archive = Vec::new();
+        std::io::Read::read_to_end(&mut zipped, &mut archive).unwrap();
+        for (body, content_type, extension) in [
+            (html.as_slice(), "application/zip", ".html"),
+            (archive.as_slice(), "application/octet-stream", ".html.zip"),
+        ] {
+            // Split the ZIP signature across chunks and omit Content-Length.
+            let mut response = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n").into_bytes();
+            response.extend_from_slice(&body[..2]);
+            response.extend_from_slice(format!("\r\n{:x}\r\n", body.len() - 2).as_bytes());
+            response.extend_from_slice(&body[2..]);
+            response.extend_from_slice(b"\r\n0\r\n\r\n");
+            let base_url = spawn_raw_server(response).await;
+            let data = download_chain(
+                std::sync::Arc::new(make_book("html")),
+                "html".to_string(),
+                make_source_config(base_url),
+                false,
+                true,
+                generous_limits(),
+            )
+            .await
+            .unwrap();
+            assert!(data.filename.ends_with(extension));
+            assert!(data.filename_ascii.ends_with(extension));
+            assert_eq!(data.data_size, body.len());
+            let mut bytes = Vec::new();
+            data.get_async_read().read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, body);
+        }
     }
 
     #[tokio::test]
@@ -1201,7 +1222,7 @@ mod tests {
 
         let data = result.expect("download_chain should succeed with valid Content-Length");
         assert_eq!(data.data_size, body.len());
-        assert!(matches!(data.data, Data::Response(_)));
+        assert!(matches!(data.data, Data::Response(..)));
 
         let mut reader = data.get_async_read();
         let mut buf = Vec::new();

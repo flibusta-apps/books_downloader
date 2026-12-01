@@ -1,9 +1,13 @@
 use std::io::{Read, Seek};
 
 use tempfile::SpooledTempFile;
+use zip::read::ZipReadOptions;
+use zip::unstable::read::ZipIterable;
 use zip::write::FileOptions;
 
 use super::error::DownloadError;
+
+const MAX_ARCHIVE_ENTRIES: usize = 1024;
 
 pub fn unzip<R: Read + Seek>(
     tmp_file: R,
@@ -11,26 +15,31 @@ pub fn unzip<R: Read + Seek>(
     max_decompressed_bytes: u64,
     max_compression_ratio: u64,
 ) -> Result<(SpooledTempFile, usize), DownloadError> {
-    let mut archive = zip::ZipArchive::new(tmp_file).map_err(|_| DownloadError::BadArchive)?;
+    // The stable stream reader cannot read entries whose sizes are in data descriptors.
+    // ZipIterable (from the locked zip release) reads the central directory one entry at a time.
+    let mut archive = ZipIterable::try_new(tmp_file, Default::default())
+        .map_err(|_| DownloadError::BadArchive)?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(DownloadError::BadArchive);
+    }
 
-    let file_type_lower = file_type.to_lowercase();
-
-    for i in 0..archive.len() {
-        let mut file = archive.by_index(i).map_err(|_| DownloadError::BadArchive)?;
-        let matches_ext = file
+    let entries = archive.files().map_err(|_| DownloadError::BadArchive)?;
+    while let Some(entry) = entries.next() {
+        let entry = entry.map_err(|_| DownloadError::BadArchive)?;
+        let matches_ext = entry
             .name()
             .map(|filename| {
                 filename
                     .rsplit('.')
                     .next()
-                    .map(|ext| ext.eq_ignore_ascii_case(&file_type_lower))
+                    .map(|ext| ext.eq_ignore_ascii_case(file_type))
                     .unwrap_or(false)
             })
             .unwrap_or(false);
 
-        if !file.is_dir() && matches_ext {
-            let declared_size = file.size();
-            let compressed_size = file.compressed_size().max(1);
+        if !entry.is_dir() && matches_ext {
+            let declared_size = entry.size();
+            let compressed_size = entry.compressed_size().max(1);
 
             if declared_size > max_decompressed_bytes {
                 return Err(DownloadError::BadArchive);
@@ -40,11 +49,16 @@ pub fn unzip<R: Read + Seek>(
                 return Err(DownloadError::BadArchive);
             }
 
+            let mut file = entry
+                .with_reader(entries.reader_mut(), ZipReadOptions::default())
+                .map_err(|_| DownloadError::BadArchive)?;
             let mut output_file = tempfile::spooled_tempfile(5 * 1024 * 1024);
             let mut limited = (&mut file).take(max_decompressed_bytes.saturating_add(1));
 
             let size: usize = match std::io::copy(&mut limited, &mut output_file) {
-                Ok(v) if v > max_decompressed_bytes => return Err(DownloadError::BadArchive),
+                Ok(v) if v == 0 || v > max_decompressed_bytes => {
+                    return Err(DownloadError::BadArchive);
+                }
                 Ok(v) => v.try_into().map_err(|_| DownloadError::BadArchive)?,
                 Err(_) => return Err(DownloadError::BadArchive),
             };
@@ -118,6 +132,49 @@ mod tests {
 
     const GENEROUS_MAX_DECOMPRESSED: u64 = 5 * 1024 * 1024;
     const GENEROUS_MAX_RATIO: u64 = 1000;
+
+    #[test]
+    fn unzips_entry_written_with_a_data_descriptor() {
+        let mut archive = zip::ZipWriter::new_stream(Vec::new());
+        let options = FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        archive.start_file::<_, ()>("book.fb2", options).unwrap();
+        archive.write_all(b"book").unwrap();
+        let data = archive.finish().unwrap().into_inner();
+        assert_eq!(data[6] & 0x08, 0x08, "ZIP data descriptor flag must be set");
+        let (mut book, size) = unzip(
+            std::io::Cursor::new(data),
+            "fb2",
+            GENEROUS_MAX_DECOMPRESSED,
+            GENEROUS_MAX_RATIO,
+        )
+        .unwrap();
+        let mut contents = Vec::new();
+        book.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"book");
+        assert_eq!(size, contents.len());
+    }
+
+    #[test]
+    fn rejects_archives_with_too_many_entries_even_if_the_book_is_first() {
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        archive.start_file::<_, ()>("book.fb2", options).unwrap();
+        archive.write_all(b"book").unwrap();
+        for n in 0..MAX_ARCHIVE_ENTRIES {
+            archive
+                .start_file::<_, ()>(format!("{n}.txt"), options)
+                .unwrap();
+        }
+        assert!(matches!(
+            unzip(
+                archive.finish().unwrap(),
+                "fb2",
+                GENEROUS_MAX_DECOMPRESSED,
+                GENEROUS_MAX_RATIO
+            ),
+            Err(DownloadError::BadArchive)
+        ));
+    }
 
     #[test]
     fn cancelled_zip_stops_copy() {

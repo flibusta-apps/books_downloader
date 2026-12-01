@@ -62,6 +62,8 @@ pub enum AppError {
     BadArchive,
     TooLarge,
     ConverterFailed(u16),
+    ConverterUnavailable,
+    ConverterTimeout,
     Timeout,
     Busy,
     UpstreamError,
@@ -72,9 +74,10 @@ impl AppError {
     fn status_code(&self) -> StatusCode {
         match self {
             AppError::NotFound => StatusCode::NOT_FOUND,
-            AppError::Timeout => StatusCode::GATEWAY_TIMEOUT,
-            AppError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            AppError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+            AppError::Timeout | AppError::ConverterTimeout => StatusCode::GATEWAY_TIMEOUT,
+            AppError::TooLarge | AppError::ConverterFailed(413) => StatusCode::PAYLOAD_TOO_LARGE,
+            AppError::ConverterFailed(422) => StatusCode::UNPROCESSABLE_ENTITY,
+            AppError::Busy | AppError::ConverterUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::SourceUnavailable
             | AppError::BadArchive
@@ -89,6 +92,8 @@ impl AppError {
             AppError::SourceUnavailable => "Upstream source unavailable".to_string(),
             AppError::BadArchive => "Downloaded archive was invalid".to_string(),
             AppError::ConverterFailed(status) => format!("Converter failed with status {status}"),
+            AppError::ConverterUnavailable => "Converter is unavailable".to_string(),
+            AppError::ConverterTimeout => "Converter timed out".to_string(),
             AppError::TooLarge => "Source file is too large".to_string(),
             AppError::Busy => "Too many concurrent downloads".to_string(),
             AppError::Timeout => "Download timed out".to_string(),
@@ -125,7 +130,8 @@ impl From<DownloadError> for AppError {
             DownloadError::BadArchive => AppError::BadArchive,
             DownloadError::TooLarge => AppError::TooLarge,
             DownloadError::ConverterFailed(status) => AppError::ConverterFailed(status),
-            DownloadError::ConverterUnavailable => AppError::UpstreamError,
+            DownloadError::ConverterUnavailable => AppError::ConverterUnavailable,
+            DownloadError::ConverterTimeout => AppError::ConverterTimeout,
             DownloadError::LocalIo(_) => AppError::Internal,
             DownloadError::Timeout => AppError::Timeout,
             DownloadError::Internal(_) => AppError::Internal,
@@ -417,6 +423,37 @@ mod tests {
     fn download_error_converter_failed_maps_to_502() {
         let app_err: AppError = DownloadError::ConverterFailed(503).into();
         assert_eq!(app_err.status_code(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[test]
+    fn converter_errors_have_their_own_status_and_message() {
+        use crate::services::convert::converter_status_error;
+
+        for (upstream, status, message) in [
+            (
+                413,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Converter failed with status 413",
+            ),
+            (
+                422,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Converter failed with status 422",
+            ),
+            (408, StatusCode::GATEWAY_TIMEOUT, "Converter timed out"),
+            (504, StatusCode::GATEWAY_TIMEOUT, "Converter timed out"),
+            (
+                503,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Converter is unavailable",
+            ),
+        ] {
+            let err = converter_status_error(upstream);
+            assert!(!err.is_mirror_failure());
+            let app_error = AppError::from(err);
+            assert_eq!(app_error.status_code(), status);
+            assert_eq!(app_error.message(), message);
+        }
     }
 
     #[test]

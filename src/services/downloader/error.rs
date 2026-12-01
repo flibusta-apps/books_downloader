@@ -12,8 +12,10 @@ pub enum DownloadError {
     TooLarge,
     #[error("converter failed with status {0}")]
     ConverterFailed(u16),
-    #[error("converter is unreachable")]
+    #[error("converter is unavailable")]
     ConverterUnavailable,
+    #[error("converter timed out")]
+    ConverterTimeout,
     #[error("local I/O error: {0}")]
     LocalIo(String),
     #[error("overall download deadline exceeded")]
