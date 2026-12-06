@@ -47,4 +47,4 @@ subtle = "2.6"
 
 [dev-dependencies]
 sentry = { version = "0.49.5", features = ["test"] }
-metrics-util = "0.20"
+metrics-util = "0.21"
