@@ -38,7 +38,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 tempfile = "3.19.1"
 bytes = "1.11.1"
 axum-prometheus = "0.10.1"
-metrics = "0.24"
+metrics = "0.25"
 base64 = "0.23.1"
 thiserror = "2"
 
