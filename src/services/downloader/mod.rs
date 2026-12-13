@@ -689,6 +689,8 @@ pub async fn book_download(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum_prometheus::{metrics_exporter_prometheus::PrometheusHandle, PrometheusMetricLayer};
+    use std::sync::OnceLock;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1514,6 +1516,28 @@ mod tests {
         let result = download(42, "fb2", &source_config).await;
 
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn prometheus_exports_downloader_source_requests() {
+        static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+        let handle = HANDLE.get_or_init(|| PrometheusMetricLayer::pair().1);
+        let source_config = make_source_config("not a valid url".to_string());
+
+        assert!(matches!(
+            download(42, "fb2", &source_config).await,
+            Err(DownloadError::SourceUnavailable)
+        ));
+
+        let output = handle.render();
+        assert!(
+            output.lines().any(|line| {
+                line.starts_with("downloader_source_requests_total{")
+                    && line.contains(r#"source="invalid""#)
+                    && line.contains(r#"outcome="invalid_base_url""#)
+            }),
+            "missing labelled downloader_source_requests_total sample in /metrics:\n{output}"
+        );
     }
 
     async fn capture_request_with_source(sources_json: &str) -> String {
