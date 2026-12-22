@@ -108,7 +108,29 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  # Some runners cannot reach the server at all, so a failed hook is retried on a new runner.
+  deploy:
+    needs: build-docker-image
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      hook: ${{ steps.hook.outcome }}
+    steps:
+      - name: Invoke deployment hook
+        id: hook
+        continue-on-error: true
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+        run: curl -fsS --connect-timeout 10 --max-time 30 --retry 3 --retry-delay 5 --retry-connrefused -X POST "${WEBHOOK_URL}?BOOK_DOWNLOADER_TAG=${GITHUB_SHA}"
+
+  deploy-retry:
+    needs: deploy
+    if: needs.deploy.outputs.hook == 'failure'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
       - name: Invoke deployment hook
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
-        run: curl -fsS --connect-timeout 10 --max-time 30 --retry 10 --retry-delay 30 --retry-connrefused -X POST "${WEBHOOK_URL}?BOOK_DOWNLOADER_TAG=${GITHUB_SHA}"
+        run: curl -fsS --connect-timeout 10 --max-time 30 --retry 3 --retry-delay 5 --retry-connrefused -X POST "${WEBHOOK_URL}?BOOK_DOWNLOADER_TAG=${GITHUB_SHA}"
