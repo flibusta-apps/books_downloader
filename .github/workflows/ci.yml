@@ -111,4 +111,4 @@ jobs:
       - name: Invoke deployment hook
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
-        run: curl -fsS --retry 3 --max-time 30 -X POST "${WEBHOOK_URL}?BOOK_DOWNLOADER_TAG=${GITHUB_SHA}"
+        run: curl -fsS --connect-timeout 10 --max-time 30 --retry 10 --retry-delay 30 --retry-connrefused -X POST "${WEBHOOK_URL}?BOOK_DOWNLOADER_TAG=${GITHUB_SHA}"
